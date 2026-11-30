@@ -101,6 +101,9 @@ func makeTestDefaults() -> UserDefaults {
 func startTestServer(pairing: CompanionPairingManager, defaults: UserDefaults) async throws -> CompanionServer {
     let server = CompanionServer(pairingManager: pairing, defaults: defaults)
     server.snapshotProvider = { CompanionStateSnapshot.empty }
+    // Tests pair freely; the window and rate limit have their own tests.
+    server.openPairingWindow()
+    server.isClipMediaEnabled = true
     try server.start(port: 0)
     try await waitUntil { server.isRunning && server.listeningPort != 0 }
     return server

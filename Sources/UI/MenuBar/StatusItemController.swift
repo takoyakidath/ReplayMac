@@ -641,7 +641,8 @@ public final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openAvailableUpdate() {
-        guard let releaseURL = state.availableUpdate?.releaseURL else {
+        guard let releaseURL = state.availableUpdate?.releaseURL,
+              releaseURL.scheme == "https", releaseURL.host == "github.com" else {
             return
         }
         NSWorkspace.shared.open(releaseURL)

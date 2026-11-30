@@ -250,7 +250,7 @@ public actor LongBufferRecorder {
             } catch {
                 // Every segment writer will fail to open after this, so say why.
                 logger.error(
-                    "Failed to create long-buffer segment directory path=\(segmentDirectory.path, privacy: .public) error=\(Self.describeError(error), privacy: .public)"
+                    "Failed to create long-buffer segment directory path=\(segmentDirectory.path, privacy: .private) error=\(Self.describeError(error), privacy: .public)"
                 )
             }
         }
@@ -405,7 +405,7 @@ public actor LongBufferRecorder {
         for (index, segment) in selectedSegments.enumerated() {
             let exists = FileManager.default.fileExists(atPath: segment.url.path)
             logger.debug(
-                "Selected segment exportID=\(exportID, privacy: .public) segmentID=\(segment.id, privacy: .public) index=\(index, privacy: .public) path=\(segment.url.path, privacy: .public) exists=\(exists, privacy: .public) startPTS=\(segment.startPTS, privacy: .public) endPTS=\(segment.endPTS, privacy: .public)"
+                "Selected segment exportID=\(exportID, privacy: .public) segmentID=\(segment.id, privacy: .public) index=\(index, privacy: .public) path=\(segment.url.path, privacy: .private) exists=\(exists, privacy: .public) startPTS=\(segment.startPTS, privacy: .public) endPTS=\(segment.endPTS, privacy: .public)"
             )
         }
         guard existingCount == selectedSegments.count else {
@@ -429,12 +429,12 @@ public actor LongBufferRecorder {
             )
             stagingDirectory = staged.directory
             logger.info(
-                "Staged long-buffer export id=\(exportID, privacy: .public) copiedSegments=\(staged.segments.count, privacy: .public) directory=\(staged.directory.path, privacy: .public)"
+                "Staged long-buffer export id=\(exportID, privacy: .public) copiedSegments=\(staged.segments.count, privacy: .public) directory=\(staged.directory.path, privacy: .private)"
             )
             for segment in staged.segments {
                 let exists = FileManager.default.fileExists(atPath: segment.url.path)
                 logger.debug(
-                    "Composition input exportID=\(exportID, privacy: .public) segmentID=\(segment.id, privacy: .public) path=\(segment.url.path, privacy: .public) exists=\(exists, privacy: .public) startPTS=\(segment.startPTS, privacy: .public) endPTS=\(segment.endPTS, privacy: .public)"
+                    "Composition input exportID=\(exportID, privacy: .public) segmentID=\(segment.id, privacy: .public) path=\(segment.url.path, privacy: .private) exists=\(exists, privacy: .public) startPTS=\(segment.startPTS, privacy: .public) endPTS=\(segment.endPTS, privacy: .public)"
                 )
             }
 
@@ -450,7 +450,7 @@ public actor LongBufferRecorder {
 
             await cleanupStagingDirectory(staged.directory, exportID: exportID)
             logger.info(
-                "Completed long-buffer export id=\(exportID, privacy: .public) output=\(outputURL.path, privacy: .public)"
+                "Completed long-buffer export id=\(exportID, privacy: .public) output=\(outputURL.path, privacy: .private)"
             )
             return outputURL
         } catch {
@@ -970,7 +970,7 @@ public actor LongBufferRecorder {
         for segment in expired {
             let owners = segmentPinOwners[segment.url, default: []].sorted().joined(separator: ",")
             logger.info(
-                "Prune attempt segmentID=\(segment.id, privacy: .public) path=\(segment.url.path, privacy: .public) pinnedByExportIDs=\(owners, privacy: .public) cutoffPTS=\(cutoff, privacy: .public)"
+                "Prune attempt segmentID=\(segment.id, privacy: .public) path=\(segment.url.path, privacy: .private) pinnedByExportIDs=\(owners, privacy: .public) cutoffPTS=\(cutoff, privacy: .public)"
             )
             requestSegmentDeletion(segment.url, reason: "buffer pruning")
         }
@@ -987,7 +987,7 @@ public actor LongBufferRecorder {
             pendingDeletionURLs.insert(url)
             let ownerDescription = pinOwners.sorted().joined(separator: ",")
             logger.notice(
-                "Deferred long-buffer segment deletion path=\(url.path, privacy: .public) reason=\(reason, privacy: .public) pinCount=\(pinOwners.count, privacy: .public) exportIDs=\(ownerDescription, privacy: .public)"
+                "Deferred long-buffer segment deletion path=\(url.path, privacy: .private) reason=\(reason, privacy: .public) pinCount=\(pinOwners.count, privacy: .public) exportIDs=\(ownerDescription, privacy: .public)"
             )
             return
         }
@@ -998,11 +998,11 @@ public actor LongBufferRecorder {
                 try FileManager.default.removeItem(at: url)
             }
             logger.debug(
-                "Deleted long-buffer segment path=\(url.path, privacy: .public) reason=\(reason, privacy: .public) existed=\(existed, privacy: .public)"
+                "Deleted long-buffer segment path=\(url.path, privacy: .private) reason=\(reason, privacy: .public) existed=\(existed, privacy: .public)"
             )
         } catch {
             logger.error(
-                "Failed deleting long-buffer segment path=\(url.path, privacy: .public) reason=\(reason, privacy: .public) error=\(Self.describeError(error), privacy: .public)"
+                "Failed deleting long-buffer segment path=\(url.path, privacy: .private) reason=\(reason, privacy: .public) error=\(Self.describeError(error), privacy: .public)"
             )
         }
         removeEmptyDirectoryIfPossible(url.deletingLastPathComponent())
@@ -1062,16 +1062,16 @@ public actor LongBufferRecorder {
                 try FileManager.default.removeItem(at: url)
                 removedCount += 1
                 logger.notice(
-                    "Removed orphaned long-buffer segment path=\(url.path, privacy: .public)"
+                    "Removed orphaned long-buffer segment path=\(url.path, privacy: .private)"
                 )
             } catch {
                 logger.error(
-                    "Failed removing orphaned long-buffer segment path=\(url.path, privacy: .public) error=\(Self.describeError(error), privacy: .public)"
+                    "Failed removing orphaned long-buffer segment path=\(url.path, privacy: .private) error=\(Self.describeError(error), privacy: .public)"
                 )
             }
         }
         logger.info(
-            "Completed orphaned long-buffer cleanup directory=\(directory.path, privacy: .public) removed=\(removedCount, privacy: .public)"
+            "Completed orphaned long-buffer cleanup directory=\(directory.path, privacy: .private) removed=\(removedCount, privacy: .public)"
         )
         removeEmptyDirectoryIfPossible(directory)
     }

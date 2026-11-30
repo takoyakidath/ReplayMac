@@ -108,6 +108,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var settingsObservations: [Defaults.Observation] = []
     var settingsReconcileTask: Task<Void, Never>?
     var companionThemeSubscription: AnyCancellable?
+    var companionClipStreamingObservation: Defaults.Observation?
+    var powerModeApplyTask: Task<Void, Never>?
     var companionVolumeBroadcastTask: Task<Void, Never>?
     var pendingRuntimeSettingsReconcile = false
     var pendingVideoShapeReconcile = false
@@ -295,6 +297,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.syncBufferDurationToSettings()
         }
 
+        configurePowerMonitoring()
         setupSettingsObservations()
         setupGameAutoRecord()
         syncMemoryCapsToSettings()

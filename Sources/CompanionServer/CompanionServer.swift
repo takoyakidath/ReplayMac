@@ -45,6 +45,54 @@ public final class CompanionServer: ObservableObject {
     @Published public private(set) var localIPAddresses: [String] = []
     /// Why the server isn't running, in words for the settings screen.
     @Published public private(set) var lastError: String?
+    /// New devices may only ask to pair until this moment. Opened from the
+    /// Mac's own settings, never from the network.
+    @Published public private(set) var pairingWindowEndsAt: Date?
+
+    /// How long "Allow New Device" accepts pairing requests.
+    public static let pairingWindowDuration: TimeInterval = 5 * 60
+    /// At most this many Allow prompts, from any devices, per `pairingRateWindow`.
+    static let maxPairingPromptsPerWindow = 3
+    static let pairingRateWindow: TimeInterval = 60
+
+    /// Whether paired phones may download clip files. The media server sends
+    /// clips over plain HTTP, so it stays off (and its port closed) until
+    /// the user opts in.
+    public var isClipMediaEnabled = false {
+        didSet {
+            guard isClipMediaEnabled != oldValue else { return }
+            if isClipMediaEnabled {
+                if listener != nil { startMediaServer() }
+            } else {
+                mediaServer.stop()
+                mediaPort = 0
+            }
+        }
+    }
+
+    public var isPairingWindowOpen: Bool {
+        guard let pairingWindowEndsAt else { return false }
+        return pairingWindowEndsAt > Date()
+    }
+
+    /// Lets new devices ask to pair for `duration`. Each request still needs
+    /// the user to click Allow and compare the code.
+    public func openPairingWindow(duration: TimeInterval = CompanionServer.pairingWindowDuration) {
+        let endsAt = Date().addingTimeInterval(duration)
+        pairingWindowEndsAt = endsAt
+        pairingWindowTask?.cancel()
+        pairingWindowTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(duration, 0) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.pairingWindowEndsAt == endsAt else { return }
+            self.pairingWindowEndsAt = nil
+        }
+    }
+
+    public func closePairingWindow() {
+        pairingWindowTask?.cancel()
+        pairingWindowTask = nil
+        pairingWindowEndsAt = nil
+    }
 
     public func isDeviceConnected(id: String) -> Bool {
         connectedDeviceIds.contains(id)
@@ -109,6 +157,12 @@ public final class CompanionServer: ObservableObject {
     /// The one pairing request the Mac is currently prompting for.
     private var pairingRequest: PairingRequest?
     private var pairingCooldowns: [String: Date] = [:]
+    /// Cooldowns by remote address, so a peer can't dodge a denial by
+    /// inventing a new device id.
+    private var hostPairingCooldowns: [String: Date] = [:]
+    private var recentPairingPrompts: [Date] = []
+    private var connectionHosts: [UUID: String] = [:]
+    private var pairingWindowTask: Task<Void, Never>?
     private let pairingManager: CompanionPairingManager
     private let defaults: UserDefaults
 
@@ -190,6 +244,13 @@ public final class CompanionServer: ObservableObject {
         self.lastError = nil
         self.localIPAddresses = Self.resolveLocalIPAddresses()
 
+        if isClipMediaEnabled {
+            startMediaServer()
+        }
+    }
+
+    private func startMediaServer() {
+        let port = listeningPort
         let preferredMediaPort: UInt16 = (port > 0 && port < UInt16.max) ? port + 1 : 0
         mediaServer.start(preferredPort: preferredMediaPort)
     }
@@ -209,6 +270,7 @@ public final class CompanionServer: ObservableObject {
         }
         mediaServer.stop()
         mediaPort = 0
+        closePairingWindow()
 
         if let request = pairingRequest {
             pairingRequest = nil
@@ -219,6 +281,7 @@ public final class CompanionServer: ObservableObject {
         }
         activeConnections.removeAll()
         connectionDevices.removeAll()
+        connectionHosts.removeAll()
         pendingAuth.removeAll()
         connectedClientsCount = 0
         connectedDeviceIds.removeAll()
@@ -265,6 +328,11 @@ public final class CompanionServer: ObservableObject {
     }
 
     private func handleNewConnection(_ connection: NWConnection) {
+        guard CompanionNetworkPolicy.isLocalPeer(connection.endpoint) else {
+            logger.notice("Refused companion connection from a non-local address")
+            connection.cancel()
+            return
+        }
         guard activeConnections.count < Self.maxConnections else {
             connection.cancel()
             return
@@ -272,6 +340,7 @@ public final class CompanionServer: ObservableObject {
 
         let connectionId = UUID()
         activeConnections[connectionId] = connection
+        connectionHosts[connectionId] = CompanionNetworkPolicy.hostKey(connection.endpoint)
         pendingAuth[connectionId] = .awaitingHello
 
         connection.stateUpdateHandler = { [weak self, weak connection] state in
@@ -361,6 +430,7 @@ public final class CompanionServer: ObservableObject {
     private func forget(_ connectionId: UUID) {
         activeConnections.removeValue(forKey: connectionId)
         pendingAuth.removeValue(forKey: connectionId)
+        connectionHosts.removeValue(forKey: connectionId)
         let wasSignedIn = connectionDevices.removeValue(forKey: connectionId) != nil
         unsubscribeAudioLevels(connectionId: connectionId)
         if pushToMuteConnections.remove(connectionId) != nil, pushToMuteConnections.isEmpty {
@@ -394,6 +464,7 @@ public final class CompanionServer: ObservableObject {
     }
 
     private func handleDeviceRevoked(_ deviceId: String) {
+        mediaServer.revokeTokens(forDevice: deviceId)
         let signedIn = connectionDevices.filter { $0.value == deviceId }.map(\.key)
         let signingIn = pendingAuth.compactMap { id, state -> UUID? in
             if case .awaitingProof(let pendingId, _, _) = state, pendingId == deviceId { return id }
@@ -504,7 +575,7 @@ public final class CompanionServer: ObservableObject {
                 }
             case "request_clip_media", "requestClipMedia":
                 if let clipId = message.clipId {
-                    handleRequestClipMedia(clipId: clipId, to: connection)
+                    handleRequestClipMedia(clipId: clipId, deviceId: connectionDevices[connectionId], to: connection)
                 }
             case "set_volume", "setVolume":
                 if let target = message.target, let volume = message.volume {
@@ -608,7 +679,9 @@ public final class CompanionServer: ObservableObject {
     private func beginPairing(connectionId: UUID, deviceId: String, deviceName: String) {
         let now = Date()
         pairingCooldowns = pairingCooldowns.filter { $0.value > now }
-        if pairingCooldowns[deviceId] != nil {
+        hostPairingCooldowns = hostPairingCooldowns.filter { $0.value > now }
+        let host = connectionHosts[connectionId]
+        if pairingCooldowns[deviceId] != nil || host.flatMap({ hostPairingCooldowns[$0] }) != nil {
             reject(connectionId, .cooldown, "Pairing was declined on the Mac. Try again in a moment.")
             return
         }
@@ -633,6 +706,19 @@ public final class CompanionServer: ObservableObject {
             return
         }
 
+        // A brand-new prompt: only while the user has opened pairing on the
+        // Mac, and never more than a few a minute from the whole network.
+        guard isPairingWindowOpen else {
+            reject(connectionId, .cooldown, "Pairing is turned off on the Mac. In \(AppBranding.name) Settings → Companion, click Allow New Device, then try again.")
+            return
+        }
+        recentPairingPrompts = recentPairingPrompts.filter { now.timeIntervalSince($0) < Self.pairingRateWindow }
+        guard recentPairingPrompts.count < Self.maxPairingPromptsPerWindow else {
+            reject(connectionId, .busy, "Too many pairing requests. Try again in a minute.")
+            return
+        }
+        recentPairingPrompts.append(now)
+
         let code = CompanionAuth.makePairingCode()
         pairingRequest = PairingRequest(deviceId: deviceId, deviceName: deviceName, code: code, connectionId: connectionId)
         pendingAuth[connectionId] = .awaitingApproval(deviceId: deviceId)
@@ -651,16 +737,23 @@ public final class CompanionServer: ObservableObject {
         guard let request = pairingRequest, request.deviceId == deviceId, request.code == code else { return }
         pairingRequest = nil
         let connectionId = request.connectionId
+        let host = connectionHosts[connectionId]
+        let applyCooldown = { [weak self] in
+            guard let self else { return }
+            let until = Date().addingTimeInterval(self.pairingCooldown)
+            self.pairingCooldowns[deviceId] = until
+            if let host { self.hostPairingCooldowns[host] = until }
+        }
 
         switch result {
         case .approved:
             let secret = pairingManager.approveDevice(id: deviceId, name: request.deviceName)
             authorize(connectionId: connectionId, deviceId: deviceId, deviceName: request.deviceName, newSecret: secret)
         case .denied:
-            pairingCooldowns[deviceId] = Date().addingTimeInterval(pairingCooldown)
+            applyCooldown()
             deny(connectionId, reason: .userDenied, deviceName: request.deviceName)
         case .timedOut:
-            pairingCooldowns[deviceId] = Date().addingTimeInterval(pairingCooldown)
+            applyCooldown()
             reject(connectionId, .timeout, "Nobody answered on the Mac. Try again when you're next to it.")
         case .cancelled:
             reject(connectionId, .busy, "The Mac couldn't show the approval prompt. Try again.")
@@ -901,7 +994,17 @@ public final class CompanionServer: ObservableObject {
         }
     }
 
-    private func handleRequestClipMedia(clipId: String, to connection: NWConnection) {
+    private func handleRequestClipMedia(clipId: String, deviceId: String?, to connection: NWConnection) {
+        guard isClipMediaEnabled else {
+            send(
+                CompanionClipMediaResponse(
+                    clipId: clipId,
+                    error: "Clip streaming is off on the Mac. Turn on “Stream clips to paired devices” in \(AppBranding.name) Settings → Companion."
+                ),
+                to: connection
+            )
+            return
+        }
         guard let fileURL = onResolveClipMediaURL?(clipId) else {
             send(CompanionClipMediaResponse(clipId: clipId, error: "Clip not found."), to: connection)
             return
@@ -917,7 +1020,7 @@ public final class CompanionServer: ObservableObject {
             return
         }
 
-        let token = mediaServer.issueToken(for: clipId, fileURL: fileURL)
+        let token = mediaServer.issueToken(for: clipId, fileURL: fileURL, deviceId: deviceId)
         send(
             CompanionClipMediaResponse(
                 clipId: clipId,

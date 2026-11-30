@@ -7,10 +7,12 @@ private let updateLogger = Logger(subsystem: "com.replaycap", category: "UpdateC
 @MainActor
 extension AppDelegate {
     func checkForAvailableUpdate() {
-        // App Store builds ship updates through the store; the menu's
-        // "Update Available" item never appears because nothing sets
-        // menuBarState.availableUpdate.
-        #if !APPSTORE
+        // App Store builds ship updates through the store, and the Custom
+        // build makes no Internet connections at all (SECURITY_AUDIT.md F-07):
+        // the check only exists when built with -DREPLAYMAC_UPSTREAM_UPDATES.
+        // Otherwise the menu's "Update Available" item never appears because
+        // nothing sets menuBarState.availableUpdate.
+        #if !APPSTORE && REPLAYMAC_UPSTREAM_UPDATES
         guard let currentVersion = UpdateChecker.currentAppVersion else {
             updateLogger.warning("Skipping update check: app version is unavailable.")
             return
@@ -33,7 +35,7 @@ extension AppDelegate {
 // rather than in the UI package: Xcode build settings (-DAPPSTORE) reach
 // these sources but not SwiftPM package targets, and App Store binaries
 // must contain no reference to out-of-store downloads.
-#if !APPSTORE
+#if !APPSTORE && REPLAYMAC_UPSTREAM_UPDATES
 extension UpdateChecker {
     // The GitHub repo keeps the ReplayMac name; only the App Store product
     // (which never compiles this code) is branded ReplayCap.
@@ -57,6 +59,10 @@ extension UpdateChecker {
         }
 
         let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
+        // The link is opened with NSWorkspace, so only ever a GitHub web page.
+        guard release.htmlURL.scheme == "https", release.htmlURL.host == "github.com" else {
+            throw UpdateCheckError.invalidResponse
+        }
         guard isVersion(release.tagName, newerThan: currentVersion) else {
             return nil
         }

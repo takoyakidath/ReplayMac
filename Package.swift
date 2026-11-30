@@ -95,7 +95,8 @@ let package = Package(
             ],
             path: "Sources/UI",
             linkerSettings: [
-                .linkedFramework("VideoToolbox")
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("IOKit")
             ]
         ),
         .target(

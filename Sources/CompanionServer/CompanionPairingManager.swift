@@ -29,8 +29,8 @@ public enum PairingPromptResult: Sendable, Equatable {
 public final class CompanionPairingManager: ObservableObject {
     public static let shared = CompanionPairingManager()
     public static let userDefaultsKey = "pairedCompanionDevices"
-    /// Where secrets lived before they moved to the Keychain. Only read to
-    /// migrate, or written as a fallback when the Keychain refuses a save.
+    /// Where secrets lived before they moved to the Keychain. Only ever read,
+    /// to migrate them, and then removed: secrets are never written here.
     static let secretsDefaultsKey = "pairedCompanionDeviceSecrets"
     public static let defaultPromptTimeout: TimeInterval = 60
 
@@ -90,19 +90,19 @@ public final class CompanionPairingManager: ObservableObject {
         saveSecrets()
     }
 
-    /// Secrets still in UserDefaults are newer than the store's copy: either
-    /// they predate the Keychain, or a Keychain save failed and fell back to
-    /// UserDefaults. Move them over, and only drop the old key once the store
-    /// has them, so paired phones keep working whatever happens.
+    /// Secrets still in UserDefaults predate the Keychain (or an older build
+    /// fell back to UserDefaults). Move them over, and remove the plaintext
+    /// copy either way: if the Keychain refuses them they stay usable for
+    /// this launch only, and the phones pair again next time.
     private func loadSecrets() -> [String: String] {
         if let legacy = defaults.dictionary(forKey: Self.secretsDefaultsKey) as? [String: String] {
             do {
                 try secretStore.saveSecrets(legacy)
-                defaults.removeObject(forKey: Self.secretsDefaultsKey)
                 logger.info("Moved \(legacy.count, privacy: .public) pairing secrets to the Keychain")
             } catch {
-                logger.error("Could not move pairing secrets to the Keychain, keeping them in UserDefaults: \(error.localizedDescription, privacy: .public)")
+                logger.error("Could not move pairing secrets to the Keychain; paired devices will need to pair again after relaunch: \(error.localizedDescription, privacy: .public)")
             }
+            defaults.removeObject(forKey: Self.secretsDefaultsKey)
             return legacy
         }
 
@@ -116,14 +116,13 @@ public final class CompanionPairingManager: ObservableObject {
     }
 
     private func saveSecrets() {
+        defaults.removeObject(forKey: Self.secretsDefaultsKey)
         do {
             try secretStore.saveSecrets(secrets)
-            defaults.removeObject(forKey: Self.secretsDefaultsKey)
         } catch {
-            // Losing the secrets would unpair every phone on the next launch,
-            // so keep them in UserDefaults until the Keychain takes them.
-            logger.error("Could not save pairing secrets to the Keychain, falling back to UserDefaults: \(error.localizedDescription, privacy: .public)")
-            defaults.set(secrets, forKey: Self.secretsDefaultsKey)
+            // Never fall back to a plaintext plist: the secrets stay in
+            // memory for this launch, and phones pair again after a relaunch.
+            logger.error("Could not save pairing secrets to the Keychain; paired devices will need to pair again after relaunch: \(error.localizedDescription, privacy: .public)")
         }
     }
 

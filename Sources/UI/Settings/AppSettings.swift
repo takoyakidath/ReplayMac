@@ -258,6 +258,31 @@ public enum AppSettings {
         Defaults[.frameRate]
     }
 
+    // MARK: Power modes
+
+    public static var powerModeSettings: PowerModeSettings {
+        PowerModeSettings(
+            isAutomaticEnabled: Defaults[.powerModeAutomaticEnabled],
+            saverThresholdPercent: min(max(Defaults[.powerSaverThresholdPercent], 5), 95),
+            ultraSaverThresholdPercent: min(max(Defaults[.powerUltraSaverThresholdPercent], 1), 90)
+        )
+    }
+
+    /// The frame rate capture runs at: the user's, capped by the power mode.
+    public static var effectiveFrameRate: Int {
+        PowerModeState.shared.adjustment.effectiveFPS(frameRate)
+    }
+
+    /// The bitrate capture encodes at: the user's, scaled by the power mode.
+    public static var effectiveBitrateMbps: Double {
+        PowerModeState.shared.adjustment.effectiveBitrateMbps(bitrateMbps)
+    }
+
+    /// Whether the encoder should favour power efficiency over speed.
+    public static var prefersPowerEfficientEncoding: Bool {
+        PowerModeState.shared.adjustment.prefersPowerEfficiency
+    }
+
     public static var queueDepth: Int {
         isFeatureEnabled(.systemAndFileTuning) ? Defaults[.queueDepth] : Defaults.Keys.queueDepth.defaultValue
     }
@@ -1008,6 +1033,25 @@ public enum AppSettings {
         maxPixelWidth: Int? = nil,
         maxPixelHeight: Int? = nil
     ) -> (width: Int, height: Int) {
+        let requested = requestedScaledDimensions(
+            displayWidth: displayWidth,
+            displayHeight: displayHeight,
+            pointPixelScale: pointPixelScale,
+            maxPixelWidth: maxPixelWidth,
+            maxPixelHeight: maxPixelHeight
+        )
+        return PowerModeState.shared.adjustment.effectiveDimensions(width: requested.width, height: requested.height)
+    }
+
+    /// The capture size the user's resolution setting asks for, before any
+    /// power-mode cap.
+    public static func requestedScaledDimensions(
+        displayWidth: Int,
+        displayHeight: Int,
+        pointPixelScale: Double = 1.0,
+        maxPixelWidth: Int? = nil,
+        maxPixelHeight: Int? = nil
+    ) -> (width: Int, height: Int) {
         switch captureResolution {
         case CaptureResolution.half.rawValue:
             return (displayWidth / 2, displayHeight / 2)
@@ -1111,6 +1155,16 @@ public extension Defaults.Keys {
     static let companionServerPort = Key<Int>("companionServerPort", default: 7375)
     static let companionHideSensitiveInfo = Key<Bool>("companionHideSensitiveInfo", default: false)
     static let companionCustomServerName = Key<String>("companionCustomServerName", default: "")
+    // The media server sends clip files over plain HTTP, so it stays off
+    // (and its port closed) until the user opts in. See SECURITY_AUDIT.md F-01.
+    static let companionClipStreamingEnabled = Key<Bool>("companionClipStreamingEnabled", default: false)
+
+    // Battery-linked power modes (see PowerModePolicy). On by default:
+    // 30% and below Power Saver, 15% and below Ultra Power Saver, normal
+    // whenever the Mac is charging or on an adapter.
+    static let powerModeAutomaticEnabled = Key<Bool>("powerModeAutomaticEnabled", default: true)
+    static let powerSaverThresholdPercent = Key<Int>("powerSaverThresholdPercent", default: PowerModeSettings.defaultSaverThreshold)
+    static let powerUltraSaverThresholdPercent = Key<Int>("powerUltraSaverThresholdPercent", default: PowerModeSettings.defaultUltraSaverThreshold)
 
     static let hasCompletedOnboarding = Key<Bool>("hasCompletedOnboarding", default: false)
     static let enabledFeatureModules = Key<Set<FeatureModule>>("enabledFeatureModules", default: ExperiencePreset.full.modules)

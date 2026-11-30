@@ -166,8 +166,10 @@ extension AppDelegate {
                 let isDual = AppSettings.captureMode == CaptureMode.dualSideBySide.rawValue
                 let captureHDR = AppSettings.isHDRCaptureActive
                 let codec: Encode.VideoCodec = captureHDR || AppSettings.videoCodec == "hevc" ? .hevc : .h264
-                let bitrate = Int(AppSettings.bitrateMbps * 1_000_000)
-                let fps = AppSettings.frameRate
+                // Effective values: the user's settings, limited by the
+                // battery-linked power mode (see PowerModePolicy).
+                let bitrate = Int(AppSettings.effectiveBitrateMbps * 1_000_000)
+                let fps = AppSettings.effectiveFrameRate
                 let queueDepth = AppSettings.queueDepth
                 let excludeOwn = AppSettings.excludeOwnAppAudio
                 var captureSystemAudioForSession = AppSettings.captureSystemAudio
@@ -482,7 +484,8 @@ extension AppDelegate {
             bitrate: bitrate,
             // The overlay composites into an 8-bit SDR canvas, so the encoder
             // must run SDR whenever the overlay is active.
-            captureHDR: cameraActive ? false : captureHDR
+            captureHDR: cameraActive ? false : captureHDR,
+            prefersPowerEfficiency: AppSettings.prefersPowerEfficientEncoding
         )
 
         isDualMode = false

@@ -216,11 +216,14 @@ for bundle in "$BIN_DIR"/*.bundle; do
   fi
 done
 
-# Hardened runtime + secure timestamp are required for notarization.
-# Ad-hoc signatures support neither, so only add them for real identities.
-HARDENING_FLAGS=""
+# Hardened runtime is always on, ad-hoc builds included: without it any
+# process running as the user could inject a dylib (DYLD_INSERT_LIBRARIES)
+# and inherit this app's Screen Recording / Microphone / Camera permissions
+# (SECURITY_AUDIT.md F-03). A secure timestamp needs a real identity, and
+# notarization additionally needs a Developer ID certificate.
+HARDENING_FLAGS="--options runtime"
 if [ "$SIGN_IDENTITY" != "-" ]; then
-  HARDENING_FLAGS="--options runtime --timestamp"
+  HARDENING_FLAGS="$HARDENING_FLAGS --timestamp"
 fi
 
 # Sign embedded frameworks first, from the inside out
@@ -233,8 +236,25 @@ if [ -d "$APP_DIR/Contents/Frameworks" ]; then
   done
 fi
 
+# Nested code (above) is signed individually from the inside out, so the
+# bundle itself is signed without the deprecated --deep flag, which would
+# re-sign nested code with the app's entitlements.
 # shellcheck disable=SC2086  # HARDENING_FLAGS intentionally word-splits
-codesign --force --deep $HARDENING_FLAGS --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" "$APP_DIR"
+codesign --force $HARDENING_FLAGS --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
+signature_flags="$(codesign -dv "$APP_DIR" 2>&1 | sed -n 's/^CodeDirectory.*flags=\([^ ]*\).*/\1/p')"
+case "$signature_flags" in
+  *runtime*) ;;
+  *)
+    printf 'Error: hardened runtime flag is missing from the signature (%s).\n' "$signature_flags" >&2
+    exit 1
+    ;;
+esac
+
 printf "Built app: %s\n" "$APP_DIR"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  printf 'Signature: ad-hoc, hardened runtime (flags %s). Not Developer ID signed and not notarized: Gatekeeper will block it after download until the user approves it.\n' "$signature_flags"
+else
+  printf 'Signature: %s, hardened runtime (flags %s). Notarization is a separate step (xcrun notarytool) and has not been run.\n' "$SIGN_IDENTITY" "$signature_flags"
+fi
