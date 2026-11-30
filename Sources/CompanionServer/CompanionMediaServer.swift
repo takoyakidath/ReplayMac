@@ -129,6 +129,9 @@ final class CompanionMediaTokenStore: @unchecked Sendable {
     private struct Entry {
         let clipId: String
         let fileURL: URL
+        /// The paired device the token was issued to, so revoking the
+        /// device also kills any link it still holds.
+        let deviceId: String?
         let expiresAt: Date
     }
 
@@ -136,13 +139,13 @@ final class CompanionMediaTokenStore: @unchecked Sendable {
     private var entries: [String: Entry] = [:]
     private let ttl: TimeInterval
 
-    init(ttl: TimeInterval = 15 * 60) {
+    init(ttl: TimeInterval = CompanionMediaServer.defaultTokenTTL) {
         self.ttl = ttl
     }
 
-    func issueToken(for clipId: String, fileURL: URL, now: Date = Date()) -> String {
+    func issueToken(for clipId: String, fileURL: URL, deviceId: String? = nil, now: Date = Date()) -> String {
         let token = Self.makeRandomHexToken()
-        let entry = Entry(clipId: clipId, fileURL: fileURL, expiresAt: now.addingTimeInterval(ttl))
+        let entry = Entry(clipId: clipId, fileURL: fileURL, deviceId: deviceId, expiresAt: now.addingTimeInterval(ttl))
         lock.lock()
         pruneLocked(now: now)
         entries[token] = entry
@@ -168,6 +171,13 @@ final class CompanionMediaTokenStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Drops every token issued to `deviceId`.
+    func removeTokens(forDevice deviceId: String) {
+        lock.lock()
+        entries = entries.filter { $0.value.deviceId != deviceId }
+        lock.unlock()
+    }
+
     var activeCount: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -183,8 +193,10 @@ final class CompanionMediaTokenStore: @unchecked Sendable {
         var bytes = [UInt8](repeating: 0, count: 32)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         if status != errSecSuccess {
+            // SystemRandomNumberGenerator is also a CSPRNG on Darwin.
+            var generator = SystemRandomNumberGenerator()
             for index in bytes.indices {
-                bytes[index] = UInt8.random(in: 0...UInt8.max)
+                bytes[index] = UInt8.random(in: 0...UInt8.max, using: &generator)
             }
         }
         return bytes.map { String(format: "%02x", $0) }.joined()
@@ -195,7 +207,13 @@ final class CompanionMediaTokenStore: @unchecked Sendable {
 /// MP4 clips to paired companion clients with full HTTP byte-range support.
 @MainActor
 public final class CompanionMediaServer {
-    public static let defaultTokenTTL: TimeInterval = 15 * 60
+    /// Long enough to scrub through a clip, short enough that a link copied
+    /// off the (unencrypted) network soon stops working.
+    nonisolated public static let defaultTokenTTL: TimeInterval = 5 * 60
+    /// A phone plays one clip at a time, with a few range requests in flight.
+    nonisolated static let maxConnections = 8
+    /// How long a connection may take to send its request head.
+    nonisolated static let headerTimeout: TimeInterval = 5
     nonisolated private static let maxHeaderBytes = 16 * 1024
     nonisolated private static let streamChunkSize = 64 * 1024
 
@@ -215,6 +233,7 @@ public final class CompanionMediaServer {
 
     private var listener: NWListener?
     private var activeConnections: [UUID: NWConnection] = [:]
+    private var headerDeadlines: [UUID: Task<Void, Never>] = [:]
     private var preferredPort: UInt16 = 0
     private var didAttemptFallbackPort = false
 
@@ -237,6 +256,8 @@ public final class CompanionMediaServer {
             connection.cancel()
         }
         activeConnections.removeAll()
+        headerDeadlines.values.forEach { $0.cancel() }
+        headerDeadlines.removeAll()
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -245,12 +266,21 @@ public final class CompanionMediaServer {
         didAttemptFallbackPort = false
     }
 
-    public func issueToken(for clipId: String, fileURL: URL) -> String {
-        tokenStore.issueToken(for: clipId, fileURL: fileURL)
+    public func issueToken(for clipId: String, fileURL: URL, deviceId: String? = nil) -> String {
+        tokenStore.issueToken(for: clipId, fileURL: fileURL, deviceId: deviceId)
+    }
+
+    /// Invalidates every playback link issued to `deviceId`.
+    public func revokeTokens(forDevice deviceId: String) {
+        tokenStore.removeTokens(forDevice: deviceId)
     }
 
     var activeTokenCount: Int {
         tokenStore.activeCount
+    }
+
+    var activeConnectionCount: Int {
+        activeConnections.count
     }
 
     private func startListener(on port: UInt16) {
@@ -320,8 +350,26 @@ public final class CompanionMediaServer {
     }
 
     private func handleNewConnection(_ connection: NWConnection) {
+        guard CompanionNetworkPolicy.isLocalPeer(connection.endpoint) else {
+            mediaLogger.notice("Refused media connection from a non-local address")
+            connection.cancel()
+            return
+        }
+        guard activeConnections.count < Self.maxConnections else {
+            connection.cancel()
+            return
+        }
         let connectionId = UUID()
         activeConnections[connectionId] = connection
+        let headerTimeout = Self.headerTimeout
+        headerDeadlines[connectionId] = Task { @MainActor [weak self, weak connection] in
+            try? await Task.sleep(nanoseconds: UInt64(headerTimeout * 1_000_000_000))
+            // Still waiting for a request head: a slow or idle client.
+            guard !Task.isCancelled, let self, self.headerDeadlines[connectionId] != nil else { return }
+            self.headerDeadlines.removeValue(forKey: connectionId)
+            self.activeConnections.removeValue(forKey: connectionId)
+            connection?.cancel()
+        }
 
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
@@ -331,6 +379,7 @@ public final class CompanionMediaServer {
             case .failed, .cancelled:
                 Task { @MainActor [weak self] in
                     self?.activeConnections.removeValue(forKey: connectionId)
+                    self?.headerDeadlines.removeValue(forKey: connectionId)?.cancel()
                 }
             default:
                 break
@@ -358,6 +407,9 @@ public final class CompanionMediaServer {
             }
 
             if let headerRange = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                Task { @MainActor [weak self] in
+                    self?.headerDeadlines.removeValue(forKey: connectionId)?.cancel()
+                }
                 let headerData = buffer[..<headerRange.lowerBound]
                 self.handleParsedHeader(Data(headerData), on: connection, connectionId: connectionId)
                 return
@@ -599,6 +651,7 @@ public final class CompanionMediaServer {
         connection.cancel()
         Task { @MainActor [weak self] in
             self?.activeConnections.removeValue(forKey: connectionId)
+            self?.headerDeadlines.removeValue(forKey: connectionId)?.cancel()
         }
     }
 }

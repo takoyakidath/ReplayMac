@@ -16,6 +16,7 @@ public struct VideoEncoderConfiguration: Equatable, Sendable {
     public let codec: VideoCodec
     public let bitrate: Int
     public var captureHDR: Bool = false
+    public var prefersPowerEfficiency: Bool = false
 }
 
 public enum VideoEncoderError: Error {
@@ -133,7 +134,8 @@ public final class VideoEncoder: @unchecked Sendable {
         fps: Int,
         codec: VideoCodec = .hevc,
         bitrate: Int = 20_000_000,
-        captureHDR: Bool = false
+        captureHDR: Bool = false,
+        prefersPowerEfficiency: Bool = false
     ) throws {
         guard !captureHDR || codec == .hevc else { throw VideoEncoderError.hdrRequiresHEVC }
         stop()
@@ -148,13 +150,17 @@ public final class VideoEncoder: @unchecked Sendable {
 
         Self.logger.info("Starting \(String(describing: codec), privacy: .public) encoder: \(width)x\(height) @ \(fps) fps, bitrate=\(bitrate) bps")
 
-        var encoderSpecification: CFDictionary?
+        // Ask for the media engine explicitly (it is the default on Apple
+        // silicon, but a software fallback would cost several watts on a
+        // fanless Mac). "Enable", not "Require": a Mac without a hardware
+        // encoder for this format still records.
+        var spec: [NSString: AnyObject] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue
+        ]
         if codec == .h264 {
-            let spec: [NSString: AnyObject] = [
-                kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue
-            ]
-            encoderSpecification = spec as CFDictionary
+            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = kCFBooleanTrue
         }
+        let encoderSpecification: CFDictionary? = spec as CFDictionary
 
         var session: VTCompressionSession?
         let createStatus = VTCompressionSessionCreate(
@@ -176,24 +182,21 @@ public final class VideoEncoder: @unchecked Sendable {
             throw VideoEncoderError.failedToCreateSession(createStatus)
         }
 
-        let bytesPerSecond = Double(bitrate) / 8.0
-        var properties: [NSString: AnyObject] = [
+        var properties: [NSString: AnyObject] = Self.rateControlProperties(
+            bitrate: bitrate,
+            fps: fps,
+            prefersPowerEfficiency: prefersPowerEfficiency
+        ).merging([
             kVTCompressionPropertyKey_RealTime: kCFBooleanTrue,
             kVTCompressionPropertyKey_AllowFrameReordering: kCFBooleanFalse,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval: NSNumber(value: fps * 2),
             kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: NSNumber(value: 2.0),
-            kVTCompressionPropertyKey_AverageBitRate: NSNumber(value: bitrate),
-            kVTCompressionPropertyKey_DataRateLimits: [
-                NSNumber(value: bytesPerSecond * 1.5),
-                NSNumber(value: 1.0)
-            ] as NSArray,
             // Tag the output BT.709 (same primaries as the sRGB capture) so the
             // MP4 tells players which matrix to use instead of leaving them to
             // guess — an untagged stream is what made saved clips look drab.
             kVTCompressionPropertyKey_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
             kVTCompressionPropertyKey_TransferFunction: kCMFormatDescriptionTransferFunction_ITU_R_709_2,
             kVTCompressionPropertyKey_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
-        ]
+        ]) { current, _ in current }
 
         if captureHDR {
             // Record portable HLG, without synthesizing optional Dolby Vision
@@ -227,9 +230,13 @@ public final class VideoEncoder: @unchecked Sendable {
             fps: fps,
             codec: codec,
             bitrate: bitrate,
-            captureHDR: captureHDR
+            captureHDR: captureHDR,
+            prefersPowerEfficiency: prefersPowerEfficiency
         )
         stateLock.unlock()
+
+        let hardware = Self.isUsingHardwareEncoder(session)
+        Self.logger.info("Encoder session ready: hardware=\(hardware.map(String.init(describing:)) ?? "unknown", privacy: .public) powerEfficient=\(prefersPowerEfficiency, privacy: .public)")
 
         if idleRefreshEnabled {
             startIdleRefreshTimer()
@@ -378,6 +385,89 @@ public final class VideoEncoder: @unchecked Sendable {
             return false
         }
         return true
+    }
+
+    /// Bitrate, keyframe and power properties, which a running session
+    /// accepts without being rebuilt.
+    static func rateControlProperties(bitrate: Int, fps: Int, prefersPowerEfficiency: Bool) -> [NSString: AnyObject] {
+        let bytesPerSecond = Double(bitrate) / 8.0
+        return [
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: NSNumber(value: max(1, fps) * 2),
+            kVTCompressionPropertyKey_AverageBitRate: NSNumber(value: bitrate),
+            kVTCompressionPropertyKey_DataRateLimits: [
+                NSNumber(value: bytesPerSecond * 1.5),
+                NSNumber(value: 1.0)
+            ] as NSArray,
+            kVTCompressionPropertyKey_MaximizePowerEfficiency: prefersPowerEfficiency ? kCFBooleanTrue : kCFBooleanFalse
+        ]
+    }
+
+    /// Changes bitrate, keyframe spacing and power preference on the running
+    /// session. Unlike `start`, this keeps the session (and therefore the
+    /// replay buffer's existing frames) intact, so a power mode change never
+    /// throws away the last minutes of gameplay. Returns false when there is
+    /// no session or VideoToolbox refused the change.
+    @discardableResult
+    public func updateRateControl(bitrate: Int, fps: Int, prefersPowerEfficiency: Bool) -> Bool {
+        submitLock.lock()
+        defer { submitLock.unlock() }
+        stateLock.lock()
+        guard let session = compressionSession, let current = _currentConfiguration else {
+            stateLock.unlock()
+            return false
+        }
+        stateLock.unlock()
+
+        let status = VTSessionSetProperties(
+            session,
+            propertyDictionary: Self.rateControlProperties(
+                bitrate: bitrate,
+                fps: fps,
+                prefersPowerEfficiency: prefersPowerEfficiency
+            ) as CFDictionary
+        )
+        guard status == noErr else {
+            Self.logger.error("Could not update encoder rate control: \(status)")
+            return false
+        }
+
+        stateLock.lock()
+        _currentConfiguration = VideoEncoderConfiguration(
+            width: current.width,
+            height: current.height,
+            fps: fps,
+            codec: current.codec,
+            bitrate: bitrate,
+            captureHDR: current.captureHDR,
+            prefersPowerEfficiency: prefersPowerEfficiency
+        )
+        stateLock.unlock()
+        Self.logger.info("Encoder rate control updated: \(fps) fps, bitrate=\(bitrate) bps, powerEfficient=\(prefersPowerEfficiency, privacy: .public)")
+        return true
+    }
+
+    /// Whether the running session is on the hardware encoder; nil when
+    /// stopped or VideoToolbox doesn't say.
+    var isHardwareAccelerated: Bool? {
+        stateLock.lock()
+        let session = compressionSession
+        stateLock.unlock()
+        return session.flatMap(Self.isUsingHardwareEncoder)
+    }
+
+    /// Whether VideoToolbox picked the hardware encoder, when it says.
+    static func isUsingHardwareEncoder(_ session: VTCompressionSession) -> Bool? {
+        var value: CFBoolean?
+        let status = withUnsafeMutablePointer(to: &value) { pointer in
+            VTSessionCopyProperty(
+                session,
+                key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                allocator: kCFAllocatorDefault,
+                valueOut: pointer
+            )
+        }
+        guard status == noErr, let value else { return nil }
+        return CFBooleanGetValue(value)
     }
 
     private func startIdleRefreshTimer() {

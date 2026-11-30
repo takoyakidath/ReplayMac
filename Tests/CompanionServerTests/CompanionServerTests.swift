@@ -424,7 +424,7 @@ final class CompanionPairingManagerTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: CompanionPairingManager.secretsDefaultsKey))
     }
 
-    func testFailedStoreWriteKeepsLegacySecrets() {
+    func testFailedStoreWriteNeverLeavesSecretsInUserDefaults() {
         let defaults = UserDefaults(suiteName: "CompanionPairingMigration-\(UUID().uuidString)")!
         let secret = Data(repeating: 9, count: 32)
         seedLegacyPairing(in: defaults, id: "dev-1", secret: secret)
@@ -433,25 +433,23 @@ final class CompanionPairingManagerTests: XCTestCase {
         store.saveError = StoreFailure()
         let manager = CompanionPairingManager(defaults: defaults, secretStore: store)
 
-        XCTAssertEqual(manager.secret(for: "dev-1"), secret)
+        XCTAssertEqual(manager.secret(for: "dev-1"), secret, "Still usable for this launch")
         XCTAssertNil(store.storedSecrets)
-        XCTAssertEqual(
-            defaults.dictionary(forKey: CompanionPairingManager.secretsDefaultsKey) as? [String: String],
-            ["dev-1": secret.base64EncodedString()],
-            "The old key must survive until the store has the secrets"
+        XCTAssertNil(
+            defaults.object(forKey: CompanionPairingManager.secretsDefaultsKey),
+            "The plaintext copy is removed even when the Keychain refuses it"
         )
 
-        // A later save that also fails still keeps every secret recoverable.
+        // A later save that also fails must not write a plaintext fallback.
         let second = manager.approveDevice(id: "dev-2", name: "Tablet")
-        let fallback = defaults.dictionary(forKey: CompanionPairingManager.secretsDefaultsKey) as? [String: String]
-        XCTAssertEqual(fallback?["dev-2"], second.base64EncodedString())
+        XCTAssertEqual(manager.secret(for: "dev-2"), second)
+        XCTAssertNil(defaults.object(forKey: CompanionPairingManager.secretsDefaultsKey))
 
-        // Once the store works again the next launch moves everything over.
+        // After a relaunch the secrets are gone: those phones pair again.
         store.saveError = nil
         let relaunched = CompanionPairingManager(defaults: defaults, secretStore: store)
-        XCTAssertEqual(relaunched.secret(for: "dev-1"), secret)
-        XCTAssertEqual(relaunched.secret(for: "dev-2"), second)
-        XCTAssertNil(defaults.object(forKey: CompanionPairingManager.secretsDefaultsKey))
+        XCTAssertNil(relaunched.secret(for: "dev-1"))
+        XCTAssertNil(relaunched.secret(for: "dev-2"))
     }
 
     func testCustomDefaultsNeverUseTheKeychain() {

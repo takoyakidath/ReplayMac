@@ -167,6 +167,14 @@ public final class FrameCompositor: @unchecked Sendable {
         lastEmitWasCameraRefresh = false
     }
 
+    /// Changes only the output frame pacing, keeping the canvas, pool and
+    /// overlay. Used when the power mode lowers the frame rate mid-capture.
+    public func setTargetFPS(_ fps: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        targetFrameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+    }
+
     /// The canvas format: the same 8-bit 4:2:0 the screen is captured in.
     /// It is what the hardware encoder takes directly, and at 1.5 bytes a
     /// pixel a canvas is well under half the size of the 32BGRA one used

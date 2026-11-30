@@ -265,6 +265,14 @@ extension AppDelegate {
 
         observeThemeForCompanion()
 
+        // Clip files go over plain HTTP, so streaming is opt-in (SECURITY_AUDIT.md F-01).
+        companionServer.isClipMediaEnabled = Defaults[.companionClipStreamingEnabled]
+        companionClipStreamingObservation = Defaults.observe(.companionClipStreamingEnabled, options: []) { [weak self] change in
+            Task { @MainActor [weak self] in
+                self?.companionServer.isClipMediaEnabled = change.newValue
+            }
+        }
+
         if AppSettings.companionServerEnabled {
             do {
                 try companionServer.start(port: UInt16(AppSettings.companionServerPort))

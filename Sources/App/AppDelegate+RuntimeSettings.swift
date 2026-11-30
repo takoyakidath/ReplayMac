@@ -368,8 +368,8 @@ extension AppDelegate {
         // Keep stream and encoder in the same range until a full HDR restart.
         let captureHDR = (isDualMode ? dualDisplay1VideoEncoder.currentConfiguration : videoEncoder.currentConfiguration)?.captureHDR ?? false
         let codec: Encode.VideoCodec = captureHDR || AppSettings.videoCodec == "hevc" ? .hevc : .h264
-        let bitrate = Int(AppSettings.bitrateMbps * 1_000_000)
-        let fps = AppSettings.frameRate
+        let bitrate = Int(AppSettings.effectiveBitrateMbps * 1_000_000)
+        let fps = AppSettings.effectiveFrameRate
 
         // Clear video ring buffers since encoded format may change
         videoRingBuffer.clear()
@@ -445,7 +445,15 @@ extension AppDelegate {
             }
 
             // Restart encoder with new codec/bitrate/resolution
-            try videoEncoder.start(width: scaled.width, height: scaled.height, fps: fps, codec: codec, bitrate: bitrate, captureHDR: captureHDR)
+            try videoEncoder.start(
+                width: scaled.width,
+                height: scaled.height,
+                fps: fps,
+                codec: codec,
+                bitrate: bitrate,
+                captureHDR: captureHDR,
+                prefersPowerEfficiency: AppSettings.prefersPowerEfficientEncoding
+            )
         }
 
         currentFPS = fps
@@ -485,7 +493,8 @@ extension AppDelegate {
                 fps: fps,
                 codec: codec,
                 bitrate: bitrate,
-                captureHDR: captureHDR
+                captureHDR: captureHDR,
+                prefersPowerEfficiency: AppSettings.prefersPowerEfficientEncoding
             )
         case .separateFiles:
             try dualDisplay1VideoEncoder.start(
@@ -494,7 +503,8 @@ extension AppDelegate {
                 fps: fps,
                 codec: codec,
                 bitrate: bitrate,
-                captureHDR: captureHDR
+                captureHDR: captureHDR,
+                prefersPowerEfficiency: AppSettings.prefersPowerEfficientEncoding
             )
             try dualDisplay2VideoEncoder.start(
                 width: display2Width,
@@ -502,7 +512,8 @@ extension AppDelegate {
                 fps: fps,
                 codec: codec,
                 bitrate: bitrate,
-                captureHDR: captureHDR
+                captureHDR: captureHDR,
+                prefersPowerEfficiency: AppSettings.prefersPowerEfficientEncoding
             )
         }
     }

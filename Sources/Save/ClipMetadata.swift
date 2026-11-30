@@ -112,7 +112,7 @@ public enum ClipMetadata {
             return []
         } catch {
             // Otherwise the library just looks empty, e.g. after folder access was lost.
-            logger.error("Could not list clips path=\(directory.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+            logger.error("Could not list clips path=\(directory.path, privacy: .private) error=\(error.localizedDescription, privacy: .public)")
             return []
         }
 

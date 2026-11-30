@@ -20,9 +20,9 @@
     <true/>
     <key>com.apple.security.files.bookmarks.app-scope</key>
     <true/>
-    <!-- GitHub release update check; dev/direct builds only -->
-    <key>com.apple.security.network.client</key>
-    <true/>
+    <!-- No network.client: this build makes no outgoing connections. The
+         GitHub update check is compiled out unless built with
+         -DREPLAYMAC_UPSTREAM_UPDATES (see SECURITY_AUDIT.md F-07). -->
     <!-- Companion WebSocket server; incoming connections -->
     <key>com.apple.security.network.server</key>
     <true/>

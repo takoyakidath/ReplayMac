@@ -353,7 +353,7 @@ public actor ClipSaver {
             Self.discardPartialClip(writer: writer, at: fileURL)
             throw error
         }
-        logger.info("Saved clip path=\(fileURL.path, privacy: .public)")
+        logger.info("Saved clip path=\(fileURL.path, privacy: .private)")
 
         NotificationCenter.default.post(name: .replayCapClipSaved, object: fileURL)
 

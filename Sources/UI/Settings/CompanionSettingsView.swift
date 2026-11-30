@@ -13,6 +13,7 @@ public struct CompanionSettingsView: View {
     @Default(.companionServerPort) private var companionServerPort
     @Default(.companionHideSensitiveInfo) private var hideSensitiveInfo
     @Default(.companionCustomServerName) private var customServerName
+    @Default(.companionClipStreamingEnabled) private var clipStreamingEnabled
     @ObservedObject private var server = CompanionServer.shared
     @ObservedObject private var pairingManager = CompanionPairingManager.shared
 
@@ -33,6 +34,7 @@ public struct CompanionSettingsView: View {
     public var body: some View {
         Form {
             serverStatusSection
+            securitySection
             networkSection
             qrPairingSection
             pairedDevicesSection
@@ -99,6 +101,9 @@ public struct CompanionSettingsView: View {
             if enabled {
                 do {
                     try server.start(port: UInt16(companionServerPort))
+                    // Turning the server on here is a deliberate act at the
+                    // Mac, so let a phone pair straight away.
+                    server.openPairingWindow()
                 } catch {
                     companionLogger.error("Failed to start companion server: \(String(describing: error), privacy: .public)")
                 }
@@ -158,6 +163,60 @@ public struct CompanionSettingsView: View {
             .padding(.vertical, 4)
         } header: {
             Text("Server Status")
+        }
+    }
+
+    // MARK: - Security Section
+
+    private var securitySection: some View {
+        Section {
+            LabeledContent {
+                if server.isPairingWindowOpen, let endsAt = server.pairingWindowEndsAt {
+                    HStack(spacing: 8) {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            let remaining = max(0, Int(endsAt.timeIntervalSince(context.date).rounded(.up)))
+                            Text(String(format: "Open · %d:%02d", remaining / 60, remaining % 60))
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundStyle(AppTheme.success)
+                        }
+                        Button("Stop") { server.closePairingWindow() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                } else {
+                    Button("Allow New Device") { server.openPairingWindow() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!server.isRunning)
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("New Device Pairing")
+                    Text("Phones that aren't paired yet can only ask to connect for 5 minutes after you click this. Paired devices always reconnect.")
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.textSecondary)
+                }
+            }
+
+            Toggle(isOn: $clipStreamingEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Stream clips to paired devices")
+                    Text("Lets the Companion app play and download your clips. Off by default.")
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.textSecondary)
+                }
+            }
+
+            Label {
+                Text("The connection to the Companion app is not encrypted. Anyone who can watch traffic on your network could see the pairing key, clip names and, if streaming is on, the clips themselves. Use it only on networks you trust, such as your home Wi-Fi or a USB cable.")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.textSecondary)
+            } icon: {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .foregroundStyle(Color.orange)
+            }
+        } header: {
+            Text("Security")
         }
     }
 
@@ -370,6 +429,7 @@ public struct CompanionSettingsView: View {
             }
 
             if showQRCode {
+                let _ = openPairingWindowForQRIfNeeded()
                 let effectivePort = server.isRunning && server.listeningPort > 0
                     ? server.listeningPort
                     : UInt16(clamping: companionServerPort)
@@ -419,6 +479,13 @@ public struct CompanionSettingsView: View {
         } header: {
             Text("Quick Pairing")
         }
+    }
+
+    /// Showing the QR code is how a new phone is paired, so it also opens
+    /// the pairing window. Deferred: SwiftUI forbids publishing during a body update.
+    private func openPairingWindowForQRIfNeeded() {
+        guard server.isRunning, !server.isPairingWindowOpen else { return }
+        DispatchQueue.main.async { server.openPairingWindow() }
     }
 
     private static let qrContext = CIContext()
